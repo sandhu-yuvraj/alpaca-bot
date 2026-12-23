@@ -1,15 +1,12 @@
 """
-Autonomous Alpaca Paper Trading Bot (v16-Render — 24/7 Cloud Edition, No Card Needed)
+Autonomous Alpaca Paper Trading Bot (v18-Render — 4C Closed | 1C + 3S Open | GTC Limits)
 - Strictly PAPER trading only (paper=True hardcoded).
 - Keeps existing open positions across restarts (CLOSE_ALL_ON_START = False).
-- Holds at most 4 positions, splitting total account equity equally (~24.5% each).
+- Dynamic slot allocation (4 total equal slots, ~24.5% of equity each):
+    * US market CLOSED: up to 4 crypto positions (BTC/USD prioritized).
+    * US market OPEN:   at most 1 crypto position + 3 US stock trades.
 - Market entries + server-side resting GTC LIMIT SELL / LIMIT COVER exits (no stop-loss).
-- Built-in lightweight HTTP health server on $PORT so Render Free Tier stays awake 24/7
-  when pinged every 10 minutes by cron-job.org (zero extra dependencies).
-- Market-hours routing:
-    * US market OPEN: scans 30 liquid US stocks/ETFs ($0 commission, Long + Short).
-    * US market CLOSED: switches to 6 liquid 24/7 crypto pairs (BTC/USD prioritized,
-      plus SOL/USD, ETH/USD, DOGE/USD, XRP/USD, AVAX/USD — Long-only).
+- Built-in lightweight HTTP health server on $PORT for Render Free Tier + cron-job.org.
 """
 
 import csv
@@ -30,34 +27,74 @@ from alpaca.data.requests import CryptoBarsRequest, StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
-from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest, MarketOrderRequest
+from alpaca.trading.requests import (
+    GetOrdersRequest,
+    LimitOrderRequest,
+    MarketOrderRequest,
+)
 
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
 DRY_RUN = False
-CLOSE_ALL_ON_START = False     # Keeps open positions across restarts
+CLOSE_ALL_ON_START = False  # Keeps open positions across restarts
 
 STOCK_SYMBOLS = [
-    "NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA", "AMD", "AVGO", "NFLX",
-    "PLTR", "COIN", "MSTR", "SOFI", "UBER", "JPM", "BAC", "V", "WMT", "COST",
-    "LLY", "XOM", "SPY", "QQQ", "IWM", "SMH", "GLD", "UUP", "FXE", "FXY",
+    "NVDA",
+    "AAPL",
+    "MSFT",
+    "AMZN",
+    "GOOGL",
+    "META",
+    "TSLA",
+    "AMD",
+    "AVGO",
+    "NFLX",
+    "PLTR",
+    "COIN",
+    "MSTR",
+    "SOFI",
+    "UBER",
+    "JPM",
+    "BAC",
+    "V",
+    "WMT",
+    "COST",
+    "LLY",
+    "XOM",
+    "SPY",
+    "QQQ",
+    "IWM",
+    "SMH",
+    "GLD",
+    "UUP",
+    "FXE",
+    "FXY",
 ]
 CRYPTO_SYMBOLS = [
-    "BTC/USD", "SOL/USD", "ETH/USD", "DOGE/USD", "XRP/USD", "AVAX/USD",
+    "BTC/USD",
+    "SOL/USD",
+    "ETH/USD",
+    "DOGE/USD",
+    "XRP/USD",
+    "AVAX/USD",
 ]
-CRYPTO_ONLY_WHEN_US_CLOSED = True  # US stocks during market hours; crypto when US market is closed
 
-MAX_OPEN_POSITIONS = 4         # Up to 4 equal positions
-EQUITY_USAGE_PCT = 0.98        # Invest 98% of equity equally (~24.5% per position)
+MAX_OPEN_POSITIONS = 4  # 4 total equal slots (~24.5% of equity each)
+MAX_CRYPTO_WHEN_CLOSED = 4  # US market closed: fill all 4 slots with crypto
+MAX_CRYPTO_WHEN_OPEN = 1  # US market open:   at most 1 crypto slot
+MAX_STOCKS_WHEN_OPEN = 3  # US market open:   up to 3 US stock slots
+EQUITY_USAGE_PCT = 0.98
 EQUITY_EXIT_TARGET = 200000.0
 
 # Resting GTC LIMIT exit profit targets above avg_entry (no stop-loss)
-STOCK_INSTANT_PROFIT_PCT = 0.0005   # +0.05% limit sell/cover on US stocks ($0 fee)
-CRYPTO_INSTANT_PROFIT_PCT = 0.0055  # +0.55% limit sell on crypto (maker exit, no spread hit)
+STOCK_INSTANT_PROFIT_PCT = 0.0005  # +0.05% limit sell/cover on US stocks ($0 fee)
+CRYPTO_INSTANT_PROFIT_PCT = (
+    0.0055  # +0.55% limit sell on crypto (maker exit, no spread hit)
+)
 
-COOLDOWN_SECONDS = 30          # Brief 30s cooldown per symbol after closing
-STATUS_PRINT_SECONDS = 120     # Print Equity/PnL every 2 minutes
+COOLDOWN_SECONDS = 30  # Brief 30s cooldown per symbol after closing
+STATUS_PRINT_SECONDS = 120  # Print Equity/PnL every 2 minutes
 LOG_FILE = "bot_trades.csv"
 
 # ==============================================================================
@@ -67,19 +104,24 @@ load_dotenv()
 API_KEY = os.getenv("ALPACA_API_KEY")
 SECRET_KEY = os.getenv("ALPACA_SECRET_KEY")
 if not API_KEY or not SECRET_KEY:
-    raise RuntimeError("Missing ALPACA_API_KEY or ALPACA_SECRET_KEY environment variables")
+    raise RuntimeError(
+        "Missing ALPACA_API_KEY or ALPACA_SECRET_KEY environment variables"
+    )
 
 trading_client = TradingClient(API_KEY, SECRET_KEY, paper=True)
 stock_data_client = StockHistoricalDataClient(API_KEY, SECRET_KEY)
 crypto_data_client = CryptoHistoricalDataClient()
 
+_crypto_norm_set: set[str] = {s.replace("/", "").upper() for s in CRYPTO_SYMBOLS}
 _closes_cache: dict[str, list[float]] = {}
-_live_prices: dict[str, float] = {}       # Updated instantly by WebSockets (lock-free)
+_live_prices: dict[str, float] = {}  # Updated instantly by WebSockets (lock-free)
 _last_checked_price: dict[str, float] = {}
 _last_trade_time: dict[str, datetime] = {}
 _positions_map: dict[str, dict] = {}
-_pending_entry_syms: set[str] = set()     # Open orders NOT yet filled as positions
-_exit_order_syms: set[str] = set()        # Held positions that already have a resting limit exit
+_pending_entry_syms: set[str] = set()  # Open orders NOT yet filled as positions
+_exit_order_syms: set[str] = (
+    set()
+)  # Held positions that already have a resting limit exit
 _account_equity: float = 0.0
 _account_cash: float = 0.0
 _account_bp: float = 0.0
@@ -138,30 +180,38 @@ def to_crypto_order_symbol(sym: str) -> str:
         return sym
     for quote in ("USDC", "USDT", "USD", "BTC"):
         if sym.endswith(quote) and len(sym) > len(quote):
-            return f"{sym[:-len(quote)]}/{quote}"
+            return f"{sym[: -len(quote)]}/{quote}"
     return sym
 
 
-def log_trade(action: str, symbol: str, qty: float, price: float, note: str = "") -> None:
+def log_trade(
+    action: str, symbol: str, qty: float, price: float, note: str = ""
+) -> None:
     file_exists = os.path.isfile(LOG_FILE)
     with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         if not file_exists:
-            writer.writerow(["timestamp_utc", "mode", "action", "symbol", "qty", "price", "note"])
-        writer.writerow([
-            datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "DRY_RUN" if DRY_RUN else "PAPER",
-            action,
-            symbol,
-            round(qty, 6),
-            round(price, 5),
-            note,
-        ])
+            writer.writerow(
+                ["timestamp_utc", "mode", "action", "symbol", "qty", "price", "note"]
+            )
+        writer.writerow(
+            [
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "DRY_RUN" if DRY_RUN else "PAPER",
+                action,
+                symbol,
+                round(qty, 6),
+                round(price, 5),
+                note,
+            ]
+        )
 
 
 def in_cooldown(norm_sym: str) -> bool:
     last_dt = _last_trade_time.get(norm_sym)
-    return last_dt is not None and (datetime.now(timezone.utc) - last_dt) < timedelta(seconds=COOLDOWN_SECONDS)
+    return last_dt is not None and (datetime.now(timezone.utc) - last_dt) < timedelta(
+        seconds=COOLDOWN_SECONDS
+    )
 
 
 def close_all_existing_positions() -> None:
@@ -170,11 +220,22 @@ def close_all_existing_positions() -> None:
         return
     try:
         positions = trading_client.get_all_positions()
-        open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
+        open_orders = trading_client.get_orders(
+            GetOrdersRequest(status=QueryOrderStatus.OPEN)
+        )
         if positions or open_orders:
             trading_client.close_all_positions(cancel_orders=True)
-            print(f"  CLOSED ALL: {len(positions)} position(s), {len(open_orders)} order(s) cancelled.", flush=True)
-            log_trade("STARTUP_CLOSE_ALL", "ALL", len(positions), 0.0, f"orders={len(open_orders)}")
+            print(
+                f"  CLOSED ALL: {len(positions)} position(s), {len(open_orders)} order(s) cancelled.",
+                flush=True,
+            )
+            log_trade(
+                "STARTUP_CLOSE_ALL",
+                "ALL",
+                len(positions),
+                0.0,
+                f"orders={len(open_orders)}",
+            )
             time.sleep(2.5)
     except Exception as exc:
         print(f"  [WARN] Startup close_all failed: {exc}", flush=True)
@@ -194,9 +255,18 @@ def seed_historical_closes() -> None:
                 feed=DataFeed.IEX,
             )
             raw = stock_data_client.get_stock_bars(req).df
-            if raw is not None and not raw.empty and isinstance(raw.index, pd.MultiIndex):
+            if (
+                raw is not None
+                and not raw.empty
+                and isinstance(raw.index, pd.MultiIndex)
+            ):
                 for sym in raw.index.get_level_values(0).unique():
-                    closes = raw.xs(sym, level=0).sort_index()["close"].astype(float).tolist()
+                    closes = (
+                        raw.xs(sym, level=0)
+                        .sort_index()["close"]
+                        .astype(float)
+                        .tolist()
+                    )
                     if closes:
                         _closes_cache[sym] = closes[-60:]
                         _live_prices.setdefault(sym, closes[-1])
@@ -214,7 +284,11 @@ def seed_historical_closes() -> None:
             )
             raw = crypto_data_client.get_crypto_bars(req).df
             if raw is not None and not raw.empty:
-                df = raw.xs(sym, level=0) if isinstance(raw.index, pd.MultiIndex) else raw
+                df = (
+                    raw.xs(sym, level=0)
+                    if isinstance(raw.index, pd.MultiIndex)
+                    else raw
+                )
                 closes = df.sort_index()["close"].astype(float).tolist()
                 if closes:
                     _closes_cache[sym] = closes[-60:]
@@ -237,7 +311,9 @@ def ensure_limit_exit_orders() -> None:
         if not is_crypto and not _market_open:
             continue
 
-        order_sym = to_crypto_order_symbol(held["symbol"]) if is_crypto else held["symbol"]
+        order_sym = (
+            to_crypto_order_symbol(held["symbol"]) if is_crypto else held["symbol"]
+        )
         pct = CRYPTO_INSTANT_PROFIT_PCT if is_crypto else STOCK_INSTANT_PROFIT_PCT
         raw_target = entry * (1.0 - pct) if is_short else entry * (1.0 + pct)
         limit_px = format_limit_price(raw_target, is_crypto=is_crypto)
@@ -261,8 +337,13 @@ def ensure_limit_exit_orders() -> None:
                 )
             )
             _exit_order_syms.add(norm)
-            print(f"  {verb} SET: {qty:.5f} {order_sym} @ ${limit_px} (+{pct*100:.2f}%)", flush=True)
-            log_trade(verb, order_sym, qty, limit_px, f"entry={entry:.5f} target_pct={pct}")
+            print(
+                f"  {verb} SET: {qty:.5f} {order_sym} @ ${limit_px} (+{pct * 100:.2f}%)",
+                flush=True,
+            )
+            log_trade(
+                verb, order_sym, qty, limit_px, f"entry={entry:.5f} target_pct={pct}"
+            )
         except Exception as exc:
             print(f"  [WARN] {verb} failed for {order_sym}: {exc}", flush=True)
 
@@ -278,7 +359,9 @@ def sync_account_state(print_status: bool = False) -> bool:
         _market_open = bool(trading_client.get_clock().is_open)
 
         positions = trading_client.get_all_positions()
-        open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
+        open_orders = trading_client.get_orders(
+            GetOrdersRequest(status=QueryOrderStatus.OPEN)
+        )
 
         prev_held = set(_positions_map.keys())
         new_map: dict[str, dict] = {}
@@ -293,10 +376,16 @@ def sync_account_state(print_status: bool = False) -> bool:
                 "is_crypto": (str(p.asset_class).lower().endswith("crypto")),
             }
 
-        for closed_norm in (prev_held - set(new_map.keys())):
+        for closed_norm in prev_held - set(new_map.keys()):
             closed_sym = _positions_map[closed_norm]["symbol"]
             print(f"  FILLED EXIT: {closed_sym} limit order executed.", flush=True)
-            log_trade("LIMIT_EXIT_FILLED", closed_sym, _positions_map[closed_norm]["qty"], 0.0, "")
+            log_trade(
+                "LIMIT_EXIT_FILLED",
+                closed_sym,
+                _positions_map[closed_norm]["qty"],
+                0.0,
+                "",
+            )
             _last_trade_time[closed_norm] = datetime.now(timezone.utc)
 
         _positions_map = new_map
@@ -309,19 +398,26 @@ def sync_account_state(print_status: bool = False) -> bool:
         now_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
         pnl = _account_equity - 100000.0
         sign = "+" if pnl >= 0 else ""
-        mode_str = "US_STOCKS" if _market_open else "CRYPTO_24x7"
+        mode_str = "US_OPEN(1C+3S)" if _market_open else "US_CLOSED(4C)"
         held_str = ", ".join(p["symbol"] for p in _positions_map.values()) or "None"
+        crypto_cnt = sum(1 for p in _positions_map.values() if p["is_crypto"])
+        stock_cnt = len(_positions_map) - crypto_cnt
         _latest_status = (
             f"[{now_str}] Mode={mode_str} | Equity=${_account_equity:,.2f} | PnL={sign}${pnl:,.2f} | "
-            f"Open={len(positions)} ({held_str}) | LimitExits={len(_exit_order_syms)} | Ticks={_tick_count}"
+            f"Open={len(positions)} ({crypto_cnt}C/{stock_cnt}S: {held_str}) | LimitExits={len(_exit_order_syms)} | Ticks={_tick_count}"
         )
 
         if print_status:
             print(_latest_status, flush=True)
 
         if _account_equity >= EQUITY_EXIT_TARGET:
-            print(f"  [TARGET HIT] Equity=${_account_equity:,.2f} >= ${EQUITY_EXIT_TARGET:,.2f}! Closing all.", flush=True)
-            log_trade("FULL_EXIT_TARGET", "ALL", 0, _account_equity, "Equity target reached")
+            print(
+                f"  [TARGET HIT] Equity=${_account_equity:,.2f} >= ${EQUITY_EXIT_TARGET:,.2f}! Closing all.",
+                flush=True,
+            )
+            log_trade(
+                "FULL_EXIT_TARGET", "ALL", 0, _account_equity, "Equity target reached"
+            )
             if not DRY_RUN:
                 trading_client.close_all_positions(cancel_orders=True)
             return False
@@ -331,7 +427,9 @@ def sync_account_state(print_status: bool = False) -> bool:
         return True
 
 
-def evaluate_tick_signal(closes: list[float], live_price: float, is_crypto: bool) -> str | None:
+def evaluate_tick_signal(
+    closes: list[float], live_price: float, is_crypto: bool
+) -> str | None:
     if len(closes) < 25:
         return None
     series = pd.Series(closes + [live_price], dtype=float)
@@ -379,7 +477,9 @@ def process_changed_prices() -> None:
     global _account_cash, _account_bp
     snapshot = dict(_live_prices)
 
-    ordered_symbols = sorted(snapshot.keys(), key=lambda s: (0 if s == "BTC/USD" else 1, s))
+    ordered_symbols = sorted(
+        snapshot.keys(), key=lambda s: (0 if s == "BTC/USD" else 1, s)
+    )
 
     for symbol in ordered_symbols:
         price = snapshot[symbol]
@@ -392,13 +492,25 @@ def process_changed_prices() -> None:
 
         if norm in _positions_map or norm in _pending_entry_syms or in_cooldown(norm):
             continue
-        if len(_positions_map) + len(_pending_entry_syms) >= MAX_OPEN_POSITIONS:
+
+        open_crypto = sum(1 for p in _positions_map.values() if p["is_crypto"]) + sum(
+            1 for s in _pending_entry_syms if s in _crypto_norm_set
+        )
+        open_stocks = sum(
+            1 for p in _positions_map.values() if not p["is_crypto"]
+        ) + sum(1 for s in _pending_entry_syms if s not in _crypto_norm_set)
+
+        if open_crypto + open_stocks >= MAX_OPEN_POSITIONS:
             continue
 
-        if not is_crypto and not _market_open:
-            continue
-        if is_crypto and CRYPTO_ONLY_WHEN_US_CLOSED and _market_open:
-            continue
+        # Dynamic slot rules: 4 crypto when closed; max 1 crypto + 3 stocks when open
+        if is_crypto:
+            max_c = MAX_CRYPTO_WHEN_OPEN if _market_open else MAX_CRYPTO_WHEN_CLOSED
+            if open_crypto >= max_c:
+                continue
+        else:
+            if not _market_open or open_stocks >= MAX_STOCKS_WHEN_OPEN:
+                continue
 
         closes = _closes_cache.get(symbol)
         if not closes:
@@ -432,7 +544,7 @@ def process_changed_prices() -> None:
                     print(f"  [WARN] Buy {symbol} failed: {exc}", flush=True)
                     _pending_entry_syms.discard(norm)
         else:
-            is_short = (signal_dir == "SELL")
+            is_short = signal_dir == "SELL"
             dollars = compute_equal_slot_dollars(is_short=is_short)
             qty = int(dollars // price)
             if qty < 1:
@@ -505,7 +617,10 @@ def start_crypto_stream() -> None:
 
 
 if __name__ == "__main__":
-    print("Starting Alpaca Paper Bot v16-Render (24/7 Cloud | GTC Limits | 4 Slots | No SL)...", flush=True)
+    print(
+        "Starting Alpaca Paper Bot v18-Render (4C Closed | 1C+3S Open | GTC Limits)...",
+        flush=True,
+    )
     threading.Thread(target=start_health_server, daemon=True).start()
 
     if CLOSE_ALL_ON_START:
@@ -531,7 +646,7 @@ if __name__ == "__main__":
             seed_historical_closes()
             last_bars = now
         if now - last_sync >= 3:
-            should_print = (now - last_print >= STATUS_PRINT_SECONDS)
+            should_print = now - last_print >= STATUS_PRINT_SECONDS
             if not sync_account_state(print_status=should_print):
                 break
             last_sync = now
