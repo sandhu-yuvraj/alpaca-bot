@@ -1,5 +1,5 @@
 """
-Autonomous Alpaca Paper Trading Bot (v2.5-Render — Fast 4-Slot Fill | Smart Rotation | +0.05% TP / -0.20% SL)
+Autonomous Alpaca Paper Trading Bot (v2.6-Render — Fast 4-Slot Fill | Smart Rotation | +0.05% TP / -0.20% SL)
 - Strictly PAPER trading only (paper=True hardcoded).
 - NO crypto trading (zero new crypto entries; one-time flush of legacy crypto at US open if loss < $10,000).
 - Keeps existing open positions across restarts (CLOSE_ALL_ON_START = False) and RETAINS ALL
@@ -176,6 +176,26 @@ def normalize_symbol(sym: str) -> str:
     return sym.replace("/", "").upper()
 
 
+def fmt_pl(pl_usd: float) -> str:
+    return f"+${pl_usd:,.2f}" if pl_usd >= 0 else f"-${abs(pl_usd):,.2f}"
+
+
+def get_closed_exit_price(symbol: str, fallback_px: float) -> float:
+    """Fetch the actual filled_avg_price of the most recent closed order for accurate FILLED EXIT P&L."""
+    try:
+        recent = trading_client.get_orders(
+            GetOrdersRequest(status=QueryOrderStatus.CLOSED, symbols=[symbol], limit=5)
+        )
+        for o in recent:
+            if getattr(o, "filled_avg_price", None):
+                px = float(o.filled_avg_price)
+                if px > 0:
+                    return px
+    except Exception:
+        pass
+    return fallback_px
+
+
 def format_limit_price(price: float, is_crypto: bool) -> float:
     if not is_crypto:
         return round(price, 2)
@@ -323,7 +343,7 @@ def cancel_orders_and_close_symbol(
         trading_client.close_position(held["symbol"])
         suffix = f" | {extra_note}" if extra_note else ""
         print(
-            f"  {reason}: CLOSED {held['symbol']} @ ${trigger_price:.2f} (entry=${entry:.2f}, est PnL=${est_pl:+,.2f}){suffix}",
+            f"  {reason}: CLOSED {held['symbol']} @ ${trigger_price:.2f} ({fmt_pl(est_pl)}){suffix}",
             flush=True,
         )
         log_trade(
@@ -507,10 +527,27 @@ def sync_account_state(print_status: bool = False) -> bool:
                 _position_opened_at[norm] = 0.0 if prev_phase == "STARTING" else now_ts
 
         for closed_norm in prev_held - set(new_map.keys()):
-            closed_sym = _positions_map[closed_norm]["symbol"]
-            print(f"  FILLED EXIT: {closed_sym} closed.", flush=True)
+            prev_pos = _positions_map[closed_norm]
+            closed_sym = prev_pos["symbol"]
+            fallback_px = _live_prices.get(closed_sym, prev_pos["current_price"])
+            exit_px = get_closed_exit_price(closed_sym, fallback_px)
+            entry_px = prev_pos["avg_entry"]
+            qty = prev_pos["qty"]
+            realized_pl = (
+                (entry_px - exit_px) * qty
+                if prev_pos["is_short"]
+                else (exit_px - entry_px) * qty
+            )
+            print(
+                f"  FILLED EXIT: {closed_sym} closed @ ${exit_px:.2f} ({fmt_pl(realized_pl)})",
+                flush=True,
+            )
             log_trade(
-                "EXIT_FILLED", closed_sym, _positions_map[closed_norm]["qty"], 0.0, ""
+                "EXIT_FILLED",
+                closed_sym,
+                qty,
+                exit_px,
+                f"entry={entry_px:.4f} pl_usd={realized_pl:.2f}",
             )
             _last_trade_time[closed_norm] = datetime.now(timezone.utc)
             _position_opened_at.pop(closed_norm, None)
@@ -811,7 +848,7 @@ def start_stock_stream() -> None:
 
 if __name__ == "__main__":
     print(
-        "Starting Alpaca Paper Bot v2.5-Render (Fast Fill | Smart Rotation | +0.05% TP / -0.20% SL)...",
+        "Starting Alpaca Paper Bot v2.6-Render (Fast Fill | Smart Rotation | +0.05% TP / -0.20% SL)...",
         flush=True,
     )
     threading.Thread(target=start_health_server, daemon=True).start()
