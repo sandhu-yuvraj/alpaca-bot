@@ -1,14 +1,16 @@
 """
-Autonomous Alpaca Paper Trading Bot (v2.3-Render — US Stocks Only | Scored & Ranked | Retain Overnight)
+Autonomous Alpaca Paper Trading Bot (v2.5-Render — Fast 4-Slot Fill | Smart Rotation | +0.05% TP / -0.20% SL)
 - Strictly PAPER trading only (paper=True hardcoded).
 - NO crypto trading (zero new crypto entries; one-time flush of legacy crypto at US open if loss < $10,000).
 - Keeps existing open positions across restarts (CLOSE_ALL_ON_START = False) and RETAINS ALL
   open US stock positions overnight (no pre-close drain, no end-of-day forced sells).
-- 4 equal US stock/ETF slots (~24.5% of equity each), Long & Short, resting GTC LIMIT exits at +0.05%.
-- Multi-Factor Signal Scorer & Ranker (15m OHLCV bars + live trades):
-    Scores all 30 US symbols on Trend Strength (EMA9/21 vs ATR14), Fresh Crossover, Relative Volume
-    (RVOL), RSI Sweet-Spot, and VWAP Alignment, then ranks descending and fills vacant slots with
-    the highest-conviction setup(s) instead of alphabetical order.
+- 4 equal US stock/ETF slots (~24.5% of equity each), Long & Short, fast fill across all 30 US symbols
+  scored & ranked by 5 factors (EMA trend/ATR, crossover, RVOL, RSI, VWAP).
+- Smart Slot Rotation: When all 4 slots are full and a significantly stronger stock appears
+  (score >= 2.80 and beats the weakest/faded held slot by >= 1.25 after 90s min hold), automatically
+  closes 1 weak/unintended position and rotates into the top-ranked setup (max 1 swap per 120s).
+- Exits: Resting server-side GTC LIMIT take-profit at +0.05% ($0 stock commission) +
+  real-time stop-loss at -0.20% (cancels resting limit & closes at market on breach).
 - Built-in lightweight HTTP health server on $PORT for Render Free Tier + cron-job.org.
 """
 
@@ -29,35 +31,81 @@ from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
-from alpaca.trading.requests import GetOrdersRequest, LimitOrderRequest, MarketOrderRequest
+from alpaca.trading.requests import (
+    GetOrdersRequest,
+    LimitOrderRequest,
+    MarketOrderRequest,
+)
 
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
 DRY_RUN = False
-CLOSE_ALL_ON_START = False           # Keeps open positions across restarts
+CLOSE_ALL_ON_START = False  # Keeps open positions across restarts
 
 STOCK_SYMBOLS = [
-    "NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA", "AMD", "AVGO", "NFLX",
-    "PLTR", "COIN", "MSTR", "SOFI", "UBER", "JPM", "BAC", "V", "WMT", "COST",
-    "LLY", "XOM", "SPY", "QQQ", "IWM", "SMH", "GLD", "UUP", "FXE", "FXY",
+    "NVDA",
+    "AAPL",
+    "MSFT",
+    "AMZN",
+    "GOOGL",
+    "META",
+    "TSLA",
+    "AMD",
+    "AVGO",
+    "NFLX",
+    "PLTR",
+    "COIN",
+    "MSTR",
+    "SOFI",
+    "UBER",
+    "JPM",
+    "BAC",
+    "V",
+    "WMT",
+    "COST",
+    "LLY",
+    "XOM",
+    "SPY",
+    "QQQ",
+    "IWM",
+    "SMH",
+    "GLD",
+    "UUP",
+    "FXE",
+    "FXY",
 ]
 
-MAX_OPEN_POSITIONS = 4               # Always up to 4 equal US stock slots (~24.5% each)
+MAX_OPEN_POSITIONS = 4  # Always up to 4 equal US stock slots (~24.5% each)
 EQUITY_USAGE_PCT = 0.98
 EQUITY_EXIT_TARGET = 200000.0
 
-# Resting GTC LIMIT exit profit target above/below avg_entry (no ongoing stop-loss)
-STOCK_INSTANT_PROFIT_PCT = 0.0005    # +0.05% limit sell/cover on US stocks ($0 commission)
-LEGACY_CRYPTO_EXIT_PCT = 0.0055      # Only for any already-held legacy crypto before US open
-MAX_LEGACY_CRYPTO_LOSS_USD = 10000.0 # Flush any legacy crypto at US open ONLY if loss < $10,000
+# Take-profit (resting GTC LIMIT) & real-time Stop-Loss
+STOCK_INSTANT_PROFIT_PCT = (
+    0.0005  # +0.05% limit sell/cover on US stocks ($0 commission)
+)
+STOCK_STOP_LOSS_PCT = (
+    0.0020  # -0.20% real-time stop-loss (avoids instant spread whipsaw, caps losers)
+)
+LEGACY_CRYPTO_EXIT_PCT = (
+    0.0055  # Only for any already-held legacy crypto before US open
+)
+MAX_LEGACY_CRYPTO_LOSS_USD = (
+    10000.0  # Flush any legacy crypto at US open ONLY if loss < $10,000
+)
 
-# Scorer thresholds
-MIN_SIGNAL_SCORE = 1.80              # Minimum conviction score required to open a position
-MIN_RELATIVE_VOLUME = 0.80           # Avoid dead/illiquid bars (current vol >= 0.8x 20-bar avg)
+# Fast-fill scorer thresholds (still ranks all 30 symbols descending, best first)
+MIN_SIGNAL_SCORE = 0.80  # Fills all 4 slots quickly even during midday lull
+MIN_RELATIVE_VOLUME = 0.25  # Avoids only truly dead/zero-volume bars
 
-COOLDOWN_SECONDS = 30                # Brief 30s cooldown per symbol after closing
-STATUS_PRINT_SECONDS = 120           # Print Equity/PnL every 2 minutes
+# Smart Slot Rotation (close 1 weak/faded opening when a much stronger stock appears)
+ROTATION_MIN_CANDIDATE_SCORE = 2.80  # New stock must be high-conviction
+ROTATION_SCORE_MARGIN = 1.25  # Must beat weakest held slot by at least +1.25
+ROTATION_MIN_HOLD_SECONDS = 90  # Don't rotate out a position opened <90s ago
+ROTATION_COOLDOWN_SECONDS = 120  # At most 1 rotation swap every 2 minutes (anti-churn)
+
+COOLDOWN_SECONDS = 15  # Brief 15s cooldown per symbol after normal closing
+STATUS_PRINT_SECONDS = 120  # Print Equity/PnL every 2 minutes
 LOG_FILE = "bot_trades.csv"
 
 # ==============================================================================
@@ -67,19 +115,25 @@ load_dotenv()
 API_KEY = os.getenv("ALPACA_API_KEY")
 SECRET_KEY = os.getenv("ALPACA_SECRET_KEY")
 if not API_KEY or not SECRET_KEY:
-    raise RuntimeError("Missing ALPACA_API_KEY or ALPACA_SECRET_KEY environment variables")
+    raise RuntimeError(
+        "Missing ALPACA_API_KEY or ALPACA_SECRET_KEY environment variables"
+    )
 
 trading_client = TradingClient(API_KEY, SECRET_KEY, paper=True)
 stock_data_client = StockHistoricalDataClient(API_KEY, SECRET_KEY)
 
-_bars_cache: dict[str, pd.DataFrame] = {} # 15m OHLCV bars per symbol
-_live_prices: dict[str, float] = {}       # Updated instantly by stock WebSocket (lock-free)
+_bars_cache: dict[str, pd.DataFrame] = {}  # 15m OHLCV bars per symbol
+_live_prices: dict[str, float] = {}  # Updated instantly by stock WebSocket (lock-free)
 _last_trade_time: dict[str, datetime] = {}
+_position_opened_at: dict[str, float] = {}  # Track hold duration for rotation guard
 _positions_map: dict[str, dict] = {}
-_pending_entry_syms: set[str] = set()     # Open orders NOT yet filled as positions
-_exit_order_syms: set[str] = set()        # Held positions that already have a resting limit exit
-_held_skip_flush: set[str] = set()        # Legacy crypto skipped because loss >= cap
-_flush_retry_after: dict[str, float] = {} # Backoff timer if a close request fails
+_pending_entry_syms: set[str] = set()  # Open orders NOT yet filled as positions
+_exit_order_syms: set[str] = (
+    set()
+)  # Held positions that already have a resting limit exit
+_held_skip_flush: set[str] = set()  # Legacy crypto skipped because loss >= cap
+_flush_retry_after: dict[str, float] = {}  # Backoff timer if a close/SL request fails
+_last_rotation_ts: float = 0.0
 
 _account_equity: float = 0.0
 _account_cash: float = 0.0
@@ -139,30 +193,38 @@ def to_crypto_order_symbol(sym: str) -> str:
         return sym
     for quote in ("USDC", "USDT", "USD", "BTC"):
         if sym.endswith(quote) and len(sym) > len(quote):
-            return f"{sym[:-len(quote)]}/{quote}"
+            return f"{sym[: -len(quote)]}/{quote}"
     return sym
 
 
-def log_trade(action: str, symbol: str, qty: float, price: float, note: str = "") -> None:
+def log_trade(
+    action: str, symbol: str, qty: float, price: float, note: str = ""
+) -> None:
     file_exists = os.path.isfile(LOG_FILE)
     with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         if not file_exists:
-            writer.writerow(["timestamp_utc", "mode", "action", "symbol", "qty", "price", "note"])
-        writer.writerow([
-            datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "DRY_RUN" if DRY_RUN else "PAPER",
-            action,
-            symbol,
-            round(qty, 6),
-            round(price, 5),
-            note,
-        ])
+            writer.writerow(
+                ["timestamp_utc", "mode", "action", "symbol", "qty", "price", "note"]
+            )
+        writer.writerow(
+            [
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "DRY_RUN" if DRY_RUN else "PAPER",
+                action,
+                symbol,
+                round(qty, 6),
+                round(price, 5),
+                note,
+            ]
+        )
 
 
 def in_cooldown(norm_sym: str) -> bool:
     last_dt = _last_trade_time.get(norm_sym)
-    return last_dt is not None and (datetime.now(timezone.utc) - last_dt) < timedelta(seconds=COOLDOWN_SECONDS)
+    return last_dt is not None and (datetime.now(timezone.utc) - last_dt) < timedelta(
+        seconds=COOLDOWN_SECONDS
+    )
 
 
 def close_all_existing_positions() -> None:
@@ -171,11 +233,22 @@ def close_all_existing_positions() -> None:
         return
     try:
         positions = trading_client.get_all_positions()
-        open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
+        open_orders = trading_client.get_orders(
+            GetOrdersRequest(status=QueryOrderStatus.OPEN)
+        )
         if positions or open_orders:
             trading_client.close_all_positions(cancel_orders=True)
-            print(f"  CLOSED ALL: {len(positions)} position(s), {len(open_orders)} order(s) cancelled.", flush=True)
-            log_trade("STARTUP_CLOSE_ALL", "ALL", len(positions), 0.0, f"orders={len(open_orders)}")
+            print(
+                f"  CLOSED ALL: {len(positions)} position(s), {len(open_orders)} order(s) cancelled.",
+                flush=True,
+            )
+            log_trade(
+                "STARTUP_CLOSE_ALL",
+                "ALL",
+                len(positions),
+                0.0,
+                f"orders={len(open_orders)}",
+            )
             time.sleep(2.5)
     except Exception as exc:
         print(f"  [WARN] Startup close_all failed: {exc}", flush=True)
@@ -194,7 +267,11 @@ def seed_historical_bars() -> None:
         raw = stock_data_client.get_stock_bars(req).df
         if raw is not None and not raw.empty and isinstance(raw.index, pd.MultiIndex):
             for sym in raw.index.get_level_values(0).unique():
-                df = raw.xs(sym, level=0).sort_index()[["high", "low", "close", "volume"]].astype(float)
+                df = (
+                    raw.xs(sym, level=0)
+                    .sort_index()[["high", "low", "close", "volume"]]
+                    .astype(float)
+                )
                 if not df.empty:
                     _bars_cache[sym] = df.tail(60)
                     _live_prices.setdefault(sym, float(df["close"].iloc[-1]))
@@ -202,15 +279,104 @@ def seed_historical_bars() -> None:
         print(f"  [WARN] Stock seed failed: {exc}", flush=True)
 
 
-def flush_legacy_crypto(open_orders: list) -> None:
+def cancel_orders_and_close_symbol(
+    norm: str, held: dict, reason: str, trigger_price: float, extra_note: str = ""
+) -> bool:
+    """Cancel any resting GTC limit exit for this symbol, then close the position at market."""
+    now_ts = time.time()
+    if now_ts < _flush_retry_after.get(norm, 0.0):
+        return False
+
+    entry = held["avg_entry"]
+    qty = held["qty"]
+    is_short = held["is_short"]
+    est_pl = (
+        (entry - trigger_price) * qty if is_short else (trigger_price - entry) * qty
+    )
+
+    if DRY_RUN:
+        print(
+            f"  [DRY_RUN] {reason}: would close {held['symbol']} @ ${trigger_price:.2f} (est PnL=${est_pl:+,.2f})",
+            flush=True,
+        )
+        _flush_retry_after[norm] = now_ts + 30.0
+        return False
+
+    try:
+        open_orders = trading_client.get_orders(
+            GetOrdersRequest(status=QueryOrderStatus.OPEN)
+        )
+        cancelled = 0
+        for o in open_orders:
+            if normalize_symbol(o.symbol) == norm:
+                try:
+                    trading_client.cancel_order_by_id(o.id)
+                    cancelled += 1
+                except Exception as exc:
+                    print(
+                        f"  [WARN] Cancel order for {o.symbol} failed: {exc}",
+                        flush=True,
+                    )
+        if cancelled:
+            time.sleep(1.2)
+
+        trading_client.close_position(held["symbol"])
+        suffix = f" | {extra_note}" if extra_note else ""
+        print(
+            f"  {reason}: CLOSED {held['symbol']} @ ${trigger_price:.2f} (entry=${entry:.2f}, est PnL=${est_pl:+,.2f}){suffix}",
+            flush=True,
+        )
+        log_trade(
+            reason,
+            held["symbol"],
+            qty,
+            trigger_price,
+            f"entry={entry:.4f} est_pl={est_pl:.2f} {extra_note}".strip(),
+        )
+        _exit_order_syms.discard(norm)
+        _positions_map.pop(norm, None)
+        _position_opened_at.pop(norm, None)
+        _last_trade_time[norm] = datetime.now(timezone.utc)
+        return True
+    except Exception as exc:
+        print(f"  [WARN] {reason} close {held['symbol']} failed: {exc}", flush=True)
+        _flush_retry_after[norm] = now_ts + 15.0
+        return False
+
+
+def check_stock_stop_losses() -> None:
+    """Real-time -0.20% stop-loss monitor using live WebSocket + synced prices during market hours."""
+    if not _market_open or STOCK_STOP_LOSS_PCT <= 0:
+        return
+
+    for norm, held in list(_positions_map.items()):
+        if held["is_crypto"]:
+            continue
+        entry = held["avg_entry"]
+        if entry <= 0:
+            continue
+
+        live_px = _live_prices.get(held["symbol"], held["current_price"])
+        if live_px <= 0:
+            continue
+
+        if held["is_short"]:
+            stop_px = entry * (1.0 + STOCK_STOP_LOSS_PCT)
+            breached = live_px >= stop_px
+        else:
+            stop_px = entry * (1.0 - STOCK_STOP_LOSS_PCT)
+            breached = live_px <= stop_px
+
+        if breached:
+            cancel_orders_and_close_symbol(norm, held, "STOP_LOSS_HIT", live_px)
+
+
+def flush_legacy_crypto() -> None:
     """One-time cleanup: when US market is open, close any legacy crypto ONLY if loss < $10,000."""
     if not _market_open:
         return
-    now_ts = time.time()
     for norm, held in list(_positions_map.items()):
         if not held["is_crypto"]:
-            continue
-        if now_ts < _flush_retry_after.get(norm, 0.0):
             continue
 
         pl_usd = held["unrealized_pl"]
@@ -225,31 +391,9 @@ def flush_legacy_crypto(open_orders: list) -> None:
             continue
 
         _held_skip_flush.discard(norm)
-        if DRY_RUN:
-            print(f"  [DRY_RUN] LEGACY_CRYPTO_FLUSH: would close {held['symbol']} (PnL=${pl_usd:+,.2f})", flush=True)
-            continue
-
-        cancelled = 0
-        for o in open_orders:
-            if normalize_symbol(o.symbol) == norm:
-                try:
-                    trading_client.cancel_order_by_id(o.id)
-                    cancelled += 1
-                except Exception as exc:
-                    print(f"  [WARN] Cancel order for {o.symbol} failed: {exc}", flush=True)
-        if cancelled:
-            time.sleep(1.5)
-
-        try:
-            trading_client.close_position(held["symbol"])
-            print(f"  LEGACY_CRYPTO_FLUSH: CLOSED {held['symbol']} (PnL=${pl_usd:+,.2f})", flush=True)
-            log_trade("LEGACY_CRYPTO_FLUSH", held["symbol"], held["qty"], held["current_price"], f"pl_usd={pl_usd:.2f}")
-            _exit_order_syms.discard(norm)
-            _positions_map.pop(norm, None)
-            _last_trade_time[norm] = datetime.now(timezone.utc)
-        except Exception as exc:
-            print(f"  [WARN] LEGACY_CRYPTO_FLUSH close {held['symbol']} failed: {exc}", flush=True)
-            _flush_retry_after[norm] = now_ts + 60.0
+        cancel_orders_and_close_symbol(
+            norm, held, "LEGACY_CRYPTO_FLUSH", held["current_price"]
+        )
 
 
 def ensure_limit_exit_orders() -> None:
@@ -266,9 +410,22 @@ def ensure_limit_exit_orders() -> None:
         if not is_crypto and not _market_open:
             continue
 
-        order_sym = to_crypto_order_symbol(held["symbol"]) if is_crypto else held["symbol"]
+        order_sym = (
+            to_crypto_order_symbol(held["symbol"]) if is_crypto else held["symbol"]
+        )
         pct = LEGACY_CRYPTO_EXIT_PCT if is_crypto else STOCK_INSTANT_PROFIT_PCT
-        raw_target = entry * (1.0 - pct) if is_short else entry * (1.0 + pct)
+        if is_short:
+            raw_target = (
+                min(entry * (1.0 - pct), entry - 0.01)
+                if not is_crypto
+                else entry * (1.0 - pct)
+            )
+        else:
+            raw_target = (
+                max(entry * (1.0 + pct), entry + 0.01)
+                if not is_crypto
+                else entry * (1.0 + pct)
+            )
         limit_px = format_limit_price(raw_target, is_crypto=is_crypto)
         side = OrderSide.BUY if is_short else OrderSide.SELL
         verb = "LIMIT_COVER" if is_short else "LIMIT_SELL"
@@ -289,8 +446,20 @@ def ensure_limit_exit_orders() -> None:
                 )
             )
             _exit_order_syms.add(norm)
-            print(f"  {verb} SET: {qty:.5f} {order_sym} @ ${limit_px} (+{pct*100:.2f}%)", flush=True)
-            log_trade(verb, order_sym, qty, limit_px, f"entry={entry:.5f} target_pct={pct}")
+            sl_note = (
+                f" | SL -{STOCK_STOP_LOSS_PCT * 100:.2f}%" if not is_crypto else ""
+            )
+            print(
+                f"  {verb} SET: {qty:.5f} {order_sym} @ ${limit_px} (+{pct * 100:.2f}%{sl_note})",
+                flush=True,
+            )
+            log_trade(
+                verb,
+                order_sym,
+                qty,
+                limit_px,
+                f"entry={entry:.5f} target_pct={pct} sl_pct={STOCK_STOP_LOSS_PCT}",
+            )
         except Exception as exc:
             print(f"  [WARN] {verb} failed for {order_sym}: {exc}", flush=True)
 
@@ -314,8 +483,11 @@ def sync_account_state(print_status: bool = False) -> bool:
             print(f"  PHASE SWITCH: {prev_phase} -> {_current_phase}", flush=True)
 
         positions = trading_client.get_all_positions()
-        open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
+        open_orders = trading_client.get_orders(
+            GetOrdersRequest(status=QueryOrderStatus.OPEN)
+        )
 
+        now_ts = time.time()
         prev_held = set(_positions_map.keys())
         new_map: dict[str, dict] = {}
         for p in positions:
@@ -330,12 +502,18 @@ def sync_account_state(print_status: bool = False) -> bool:
                 "unrealized_pl": float(p.unrealized_pl or 0.0),
                 "is_crypto": (str(p.asset_class).lower().endswith("crypto")),
             }
+            if norm not in _position_opened_at:
+                # Positions already held at startup are eligible for rotation immediately
+                _position_opened_at[norm] = 0.0 if prev_phase == "STARTING" else now_ts
 
-        for closed_norm in (prev_held - set(new_map.keys())):
+        for closed_norm in prev_held - set(new_map.keys()):
             closed_sym = _positions_map[closed_norm]["symbol"]
-            print(f"  FILLED EXIT: {closed_sym} limit order executed.", flush=True)
-            log_trade("LIMIT_EXIT_FILLED", closed_sym, _positions_map[closed_norm]["qty"], 0.0, "")
+            print(f"  FILLED EXIT: {closed_sym} closed.", flush=True)
+            log_trade(
+                "EXIT_FILLED", closed_sym, _positions_map[closed_norm]["qty"], 0.0, ""
+            )
             _last_trade_time[closed_norm] = datetime.now(timezone.utc)
+            _position_opened_at.pop(closed_norm, None)
             _held_skip_flush.discard(closed_norm)
 
         _positions_map = new_map
@@ -343,7 +521,8 @@ def sync_account_state(print_status: bool = False) -> bool:
         _exit_order_syms = open_order_syms & set(_positions_map.keys())
         _pending_entry_syms = open_order_syms - set(_positions_map.keys())
 
-        flush_legacy_crypto(open_orders)
+        flush_legacy_crypto()
+        check_stock_stop_losses()
         ensure_limit_exit_orders()
 
         now_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
@@ -359,8 +538,13 @@ def sync_account_state(print_status: bool = False) -> bool:
             print(_latest_status, flush=True)
 
         if _account_equity >= EQUITY_EXIT_TARGET:
-            print(f"  [TARGET HIT] Equity=${_account_equity:,.2f} >= ${EQUITY_EXIT_TARGET:,.2f}! Closing all.", flush=True)
-            log_trade("FULL_EXIT_TARGET", "ALL", 0, _account_equity, "Equity target reached")
+            print(
+                f"  [TARGET HIT] Equity=${_account_equity:,.2f} >= ${EQUITY_EXIT_TARGET:,.2f}! Closing all.",
+                flush=True,
+            )
+            log_trade(
+                "FULL_EXIT_TARGET", "ALL", 0, _account_equity, "Equity target reached"
+            )
             if not DRY_RUN:
                 trading_client.close_all_positions(cancel_orders=True)
             return False
@@ -370,13 +554,15 @@ def sync_account_state(print_status: bool = False) -> bool:
         return True
 
 
-def score_stock_signal(df: pd.DataFrame, live_price: float) -> tuple[str, float, float, float] | None:
+def score_stock_signal(
+    df: pd.DataFrame, live_price: float
+) -> tuple[str, float, float, float] | None:
     """
-    Score a stock setup across 5 factors:
+    Fast-fill 5-factor stock scorer across all 30 US symbols:
       1. EMA(9) vs EMA(21) trend strength normalized by ATR(14)
       2. Fresh crossover bonus
-      3. Relative Volume (RVOL vs 20-bar average)
-      4. RSI(14) sweet-spot alignment (momentum with room to run)
+      3. Relative Volume (RVOL vs 20-bar average; relaxed floor 0.25x for midday fill)
+      4. RSI(14) sweet-spot alignment
       5. Rolling 20-bar VWAP alignment
     Returns (direction, score, rvol, rsi) or None if disqualified.
     """
@@ -394,15 +580,15 @@ def score_stock_signal(df: pd.DataFrame, live_price: float) -> tuple[str, float,
     rsi_val = (100.0 - (100.0 / (1.0 + rs))).iloc[-1]
     rsi = float(rsi_val) if pd.notna(rsi_val) else 50.0
 
-    # ATR(14) for volatility-normalized trend strength
     highs = df["high"]
     lows = df["low"]
     prev_close = df["close"].shift(1)
-    tr = pd.concat([(highs - lows), (highs - prev_close).abs(), (lows - prev_close).abs()], axis=1).max(axis=1)
+    tr = pd.concat(
+        [(highs - lows), (highs - prev_close).abs(), (lows - prev_close).abs()], axis=1
+    ).max(axis=1)
     atr_val = tr.rolling(window=14).mean().iloc[-1]
     atr = float(atr_val) if pd.notna(atr_val) and atr_val > 0 else (live_price * 0.005)
 
-    # Relative Volume (latest completed bar vs 20-bar average)
     vol_series = df["volume"].tail(20)
     avg_vol = float(vol_series.mean())
     latest_vol = float(vol_series.iloc[-1])
@@ -410,11 +596,14 @@ def score_stock_signal(df: pd.DataFrame, live_price: float) -> tuple[str, float,
     if rvol < MIN_RELATIVE_VOLUME:
         return None
 
-    # 20-bar rolling VWAP
     recent = df.tail(20)
     typical = (recent["high"] + recent["low"] + recent["close"]) / 3.0
     vol_sum = float(recent["volume"].sum())
-    vwap = float((typical * recent["volume"]).sum() / vol_sum) if vol_sum > 0 else live_price
+    vwap = (
+        float((typical * recent["volume"]).sum() / vol_sum)
+        if vol_sum > 0
+        else live_price
+    )
 
     e9_prev, e9_curr = float(ema9.iloc[-2]), float(ema9.iloc[-1])
     e21_prev, e21_curr = float(ema21.iloc[-2]), float(ema21.iloc[-1])
@@ -422,35 +611,56 @@ def score_stock_signal(df: pd.DataFrame, live_price: float) -> tuple[str, float,
     direction = None
     fresh_cross = False
 
-    if (e9_prev <= e21_prev) and (e9_curr > e21_curr) and (45.0 <= rsi <= 68.0):
+    if (e9_prev <= e21_prev) and (e9_curr > e21_curr) and (rsi <= 74.0):
         direction = "BUY"
         fresh_cross = True
-    elif (e9_curr > e21_curr) and (live_price > e9_curr) and (48.0 <= rsi <= 66.0):
+    elif (e9_curr > e21_curr) and (38.0 <= rsi <= 72.0):
         direction = "BUY"
-    elif (e9_prev >= e21_prev) and (e9_curr < e21_curr) and (32.0 <= rsi <= 55.0):
+    elif (e9_prev >= e21_prev) and (e9_curr < e21_curr) and (rsi >= 26.0):
         direction = "SELL"
         fresh_cross = True
-    elif (e9_curr < e21_curr) and (live_price < e9_curr) and (34.0 <= rsi <= 52.0):
+    elif (e9_curr < e21_curr) and (28.0 <= rsi <= 62.0):
         direction = "SELL"
 
     if direction is None:
         return None
 
-    # Compute composite conviction score (typically ~1.5 to 6.0)
     trend_score = min(2.0, abs(e9_curr - e21_curr) / atr)
     cross_bonus = 1.5 if fresh_cross else 0.0
-    vol_score = min(1.5, (rvol - 0.5) * 0.75)
+    vol_score = min(1.5, max(0.0, rvol * 0.65))
 
     ideal_rsi = 56.0 if direction == "BUY" else 44.0
-    rsi_score = max(0.0, 1.0 - abs(rsi - ideal_rsi) / 14.0)
+    rsi_score = max(0.0, 1.0 - abs(rsi - ideal_rsi) / 20.0)
 
     vwap_aligned = (live_price > vwap) if direction == "BUY" else (live_price < vwap)
     vwap_bonus = 0.6 if vwap_aligned else 0.0
 
-    total_score = round(trend_score + cross_bonus + vol_score + rsi_score + vwap_bonus, 2)
+    price_aligned = (
+        (live_price > e9_curr) if direction == "BUY" else (live_price < e9_curr)
+    )
+    price_bonus = 0.4 if price_aligned else 0.0
+
+    total_score = round(
+        trend_score + cross_bonus + vol_score + rsi_score + vwap_bonus + price_bonus, 2
+    )
     if total_score < MIN_SIGNAL_SCORE:
         return None
     return (direction, total_score, round(rvol, 2), round(rsi, 1))
+
+
+def score_held_position(held: dict) -> float:
+    """Return current signal score for a held US stock (0.0 if trend faded or flipped against us)."""
+    sym = held["symbol"]
+    df = _bars_cache.get(sym)
+    live_px = _live_prices.get(sym, held["current_price"])
+    if df is None or live_px <= 0:
+        return 0.0
+    scored = score_stock_signal(df, live_px)
+    if scored is None:
+        return 0.0
+    direction, score, _, _ = scored
+    expected_dir = "SELL" if held["is_short"] else "BUY"
+    return score if direction == expected_dir else 0.0
 
 
 def compute_equal_slot_dollars(is_short: bool) -> float:
@@ -459,14 +669,59 @@ def compute_equal_slot_dollars(is_short: bool) -> float:
     return min(target_slot, available)
 
 
-def rank_and_enter_best_stocks() -> None:
-    """Score all 30 US stocks, rank by conviction score descending, and fill vacant slots with the best setups."""
+def submit_stock_entry(
+    symbol: str, direction: str, price: float, score: float, rvol: float, rsi: float
+) -> None:
     global _account_cash, _account_bp
-    if not _market_open:
+    norm = normalize_symbol(symbol)
+    is_short = direction == "SELL"
+    dollars = compute_equal_slot_dollars(is_short=is_short)
+    qty = int(dollars // price)
+    if qty < 1:
         return
 
-    open_slots = MAX_OPEN_POSITIONS - (len(_positions_map) + len(_pending_entry_syms))
-    if open_slots <= 0:
+    spent = qty * price
+    side = OrderSide.SELL if is_short else OrderSide.BUY
+    verb = "SHORTED" if is_short else "BOUGHT"
+    print(
+        f"  {verb} {qty} {symbol} (${spent:,.2f}) | Score={score:.2f} RVOL={rvol:.2f}x RSI={rsi:.1f}",
+        flush=True,
+    )
+    log_trade(
+        f"STOCK_{verb}",
+        symbol,
+        qty,
+        price,
+        f"score={score:.2f} rvol={rvol:.2f} rsi={rsi:.1f} notional={spent:.2f}",
+    )
+    _pending_entry_syms.add(norm)
+    _last_trade_time[norm] = datetime.now(timezone.utc)
+    if not is_short:
+        _account_cash = max(0.0, _account_cash - spent)
+    _account_bp = max(0.0, _account_bp - spent)
+    if not DRY_RUN:
+        try:
+            trading_client.submit_order(
+                order_data=MarketOrderRequest(
+                    symbol=symbol,
+                    qty=qty,
+                    side=side,
+                    time_in_force=TimeInForce.DAY,
+                )
+            )
+        except Exception as exc:
+            print(f"  [WARN] {verb} {symbol} failed: {exc}", flush=True)
+            _pending_entry_syms.discard(norm)
+
+
+def rank_and_enter_best_stocks() -> None:
+    """
+    Score all 30 US stocks, rank descending:
+      - If slots are vacant, fill them immediately with the highest-scoring setups.
+      - If all 4 slots are full, rotate out 1 weak/faded opening when a much stronger stock appears.
+    """
+    global _last_rotation_ts
+    if not _market_open:
         return
 
     snapshot = dict(_live_prices)
@@ -488,49 +743,57 @@ def rank_and_enter_best_stocks() -> None:
     if not candidates:
         return
 
-    # Pick highest-conviction setups first instead of alphabetical order
     candidates.sort(key=lambda x: x[0], reverse=True)
+    open_slots = MAX_OPEN_POSITIONS - (len(_positions_map) + len(_pending_entry_syms))
 
-    for score, symbol, direction, price, rvol, rsi in candidates[:open_slots]:
-        norm = normalize_symbol(symbol)
-        is_short = (direction == "SELL")
-        dollars = compute_equal_slot_dollars(is_short=is_short)
-        qty = int(dollars // price)
-        if qty < 1:
+    # Case 1: Fill vacant slots immediately
+    if open_slots > 0:
+        for score, symbol, direction, price, rvol, rsi in candidates[:open_slots]:
+            submit_stock_entry(symbol, direction, price, score, rvol, rsi)
+        return
+
+    # Case 2: All 4 slots full -> check if #1 candidate warrants rotating out 1 weak/faded holding
+    now_ts = time.time()
+    if _pending_entry_syms or (now_ts - _last_rotation_ts) < ROTATION_COOLDOWN_SECONDS:
+        return
+
+    best_score, best_sym, best_dir, best_px, best_rvol, best_rsi = candidates[0]
+    if best_score < ROTATION_MIN_CANDIDATE_SCORE:
+        return
+
+    # Find weakest eligible US stock holding (held >= ROTATION_MIN_HOLD_SECONDS)
+    weakest = None  # (held_score, unrealized_pl, norm, held)
+    for norm, held in _positions_map.items():
+        if held["is_crypto"]:
             continue
+        opened_ts = _position_opened_at.get(norm, now_ts)
+        if (now_ts - opened_ts) < ROTATION_MIN_HOLD_SECONDS:
+            continue
+        h_score = score_held_position(held)
+        key = (h_score, held["unrealized_pl"], norm, held)
+        if weakest is None or (h_score, held["unrealized_pl"]) < (
+            weakest[0],
+            weakest[1],
+        ):
+            weakest = key
 
-        spent = qty * price
-        side = OrderSide.SELL if is_short else OrderSide.BUY
-        verb = "SHORTED" if is_short else "BOUGHT"
-        print(
-            f"  {verb} {qty} {symbol} (${spent:,.2f}) | Score={score:.2f} RVOL={rvol:.2f}x RSI={rsi:.1f}",
-            flush=True,
-        )
-        log_trade(
-            f"STOCK_{verb}",
-            symbol,
-            qty,
-            price,
-            f"score={score:.2f} rvol={rvol:.2f} rsi={rsi:.1f} notional={spent:.2f}",
-        )
-        _pending_entry_syms.add(norm)
-        _last_trade_time[norm] = datetime.now(timezone.utc)
-        if not is_short:
-            _account_cash = max(0.0, _account_cash - spent)
-        _account_bp = max(0.0, _account_bp - spent)
-        if not DRY_RUN:
-            try:
-                trading_client.submit_order(
-                    order_data=MarketOrderRequest(
-                        symbol=symbol,
-                        qty=qty,
-                        side=side,
-                        time_in_force=TimeInForce.DAY,
-                    )
-                )
-            except Exception as exc:
-                print(f"  [WARN] {verb} {symbol} failed: {exc}", flush=True)
-                _pending_entry_syms.discard(norm)
+    if weakest is None:
+        return
+
+    weak_score, _, weak_norm, weak_held = weakest
+    if (best_score - weak_score) < ROTATION_SCORE_MARGIN:
+        return
+
+    # Close the weak/unintended holding and immediately rotate into the top-ranked stock
+    weak_px = _live_prices.get(weak_held["symbol"], weak_held["current_price"])
+    note = f"swap_to={best_sym}({best_score:.2f} vs {weak_score:.2f})"
+    if cancel_orders_and_close_symbol(
+        weak_norm, weak_held, "ROTATE_OUT", weak_px, extra_note=note
+    ):
+        _last_rotation_ts = now_ts
+        time.sleep(1.5)
+        sync_account_state(print_status=False)
+        submit_stock_entry(best_sym, best_dir, best_px, best_score, best_rvol, best_rsi)
 
 
 def start_stock_stream() -> None:
@@ -547,7 +810,10 @@ def start_stock_stream() -> None:
 
 
 if __name__ == "__main__":
-    print("Starting Alpaca Paper Bot v2.3-Render (US Stocks Only | Scored & Ranked | Retain Overnight)...", flush=True)
+    print(
+        "Starting Alpaca Paper Bot v2.5-Render (Fast Fill | Smart Rotation | +0.05% TP / -0.20% SL)...",
+        flush=True,
+    )
     threading.Thread(target=start_health_server, daemon=True).start()
 
     if CLOSE_ALL_ON_START:
@@ -566,7 +832,10 @@ if __name__ == "__main__":
         time.sleep(0.25)
         now = time.time()
 
-        # Score & rank all 30 stocks once per second when a slot is vacant
+        # Real-time stop-loss check on live WebSocket prices every 0.25s
+        check_stock_stop_losses()
+
+        # Score & rank all 30 stocks once per second (fills vacant slots or rotates weak slot)
         if now - last_scan >= 1.0:
             rank_and_enter_best_stocks()
             last_scan = now
@@ -575,7 +844,7 @@ if __name__ == "__main__":
             seed_historical_bars()
             last_bars = now
         if now - last_sync >= 3:
-            should_print = (now - last_print >= STATUS_PRINT_SECONDS)
+            should_print = now - last_print >= STATUS_PRINT_SECONDS
             if not sync_account_state(print_status=should_print):
                 break
             last_sync = now
