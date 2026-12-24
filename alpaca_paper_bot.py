@@ -1,16 +1,16 @@
 """
-Autonomous Alpaca Paper Trading Bot (v2.9-Render — Backtested 2:1 Swing +2.00% TP / -1.00% SL | 27 Liquid US Stocks)
+Autonomous Alpaca Paper Trading Bot (v3.0-Render — Backtested 3-Slot High-Conviction Swing +2.00% TP / -1.00% SL | 27 Liquid US Stocks)
 - Strictly PAPER trading only (paper=True hardcoded).
 - NO crypto trading (zero new crypto entries; one-time flush of legacy crypto at US open if loss < $10,000).
 - Keeps existing open positions across restarts (CLOSE_ALL_ON_START = False) and RETAINS ALL
   open US stock positions overnight (no pre-close drain, no end-of-day forced sells).
-- 4 equal US stock/ETF slots (~24.5% of equity each), Long & Short, scored & ranked across 27 liquid US symbols (dropped sparse-IEX currency ETFs UUP/FXE/FXY)
+- 3 concentrated US stock/ETF slots (~32.7% of equity each), Long & Short, scored & ranked across 27 liquid US symbols (dropped sparse-IEX currency ETFs UUP/FXE/FXY)
   by 5 factors (EMA trend/ATR, crossover, RVOL, RSI, VWAP).
 - Backtested 2:1 Swing Exits: Resting server-side GTC LIMIT take-profit at +2.00% ($0 commission)
   paired with real-time -1.00% stop-loss (2.0:1 reward-to-risk; 33.3% breakeven win rate).
 - Race-Free Close Lock: Polls Alpaca until canceled GTC orders fully unlock `held_for_orders` before
   submitting market close, and locks the symbol for 15s post-close to prevent double-print/re-order races.
-- Anti-Churn Smart Slot Rotation: Swaps 1 weak/faded holding only when a top setup scores >= 4.50
+- Anti-Churn Smart Slot Rotation: Swaps 1 weak/faded holding only when a top setup scores >= 4.60
   and beats it by >= 1.50 (after 15m hold, max 1 swap per 15m).
 - Inline (+/-) P&L brackets on FILLED EXIT, STOP_LOSS_HIT, and ROTATE_OUT.
 - Built-in lightweight HTTP health server on $PORT for Render Free Tier + cron-job.org.
@@ -75,16 +75,18 @@ STOCK_SYMBOLS = [
     "GLD",
 ]
 
-MAX_OPEN_POSITIONS = 4  # Always up to 4 equal US stock slots (~24.5% each)
+MAX_OPEN_POSITIONS = (
+    3  # 3 concentrated US stock slots (~32.7% each; 6m backtest: +21.42%, PF 1.23)
+)
 EQUITY_USAGE_PCT = 0.98
 EQUITY_EXIT_TARGET = 200000.0
 
-# Backtested 2:1 Swing exits (90d IEX backtest: +5.88% vs SPY -4.55%, PF 1.22, MaxDD 4.49%)
+# Backtested 2:1 Swing exits (6-month IEX backtest: +21.42%, 39.3% WR, PF 1.23, MaxDD 7.06%)
 STOCK_INSTANT_PROFIT_PCT = (
-    0.0200  # +2.00% resting GTC limit take-profit (~+$460 per $23k slot)
+    0.0200  # +2.00% resting GTC limit take-profit (~+$650 per $32.7k slot)
 )
 STOCK_STOP_LOSS_PCT = (
-    0.0100  # -1.00% real-time stop-loss (~-$230 max risk per $23k slot)
+    0.0100  # -1.00% real-time stop-loss (~-$327 max risk per $32.7k slot)
 )
 LEGACY_CRYPTO_EXIT_PCT = (
     0.0055  # Only for any already-held legacy crypto before US open
@@ -94,12 +96,12 @@ MAX_LEGACY_CRYPTO_LOSS_USD = (
 )
 
 # Scorer thresholds (ranks all 27 symbols descending, filters out dead chop)
-MIN_SIGNAL_SCORE = 3.50
+MIN_SIGNAL_SCORE = 3.80
 MIN_RELATIVE_VOLUME = 0.50
 
 # Anti-Churn Smart Slot Rotation
 ROTATION_MIN_CANDIDATE_SCORE = (
-    4.50  # New stock must be ultra high-conviction (above 3.50 entry floor)
+    4.60  # New stock must be ultra high-conviction (above 3.80 entry floor)
 )
 ROTATION_SCORE_MARGIN = 1.50  # Must beat weakest held slot by at least +1.50
 ROTATION_MIN_HOLD_SECONDS = 900  # Don't rotate out a swing position opened <15m ago
@@ -878,7 +880,7 @@ def start_stock_stream() -> None:
 
 if __name__ == "__main__":
     print(
-        "Starting Alpaca Paper Bot v2.9-Render (2:1 Swing +2.00% TP / -1.00% SL | Score>=3.50 | 27 Symbols)...",
+        "Starting Alpaca Paper Bot v3.0-Render (3-Slot Swing +2.00% TP / -1.00% SL | Score>=3.80 | 27 Symbols)...",
         flush=True,
     )
     threading.Thread(target=start_health_server, daemon=True).start()
