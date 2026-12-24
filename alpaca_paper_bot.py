@@ -1,10 +1,10 @@
 """
-Autonomous Alpaca Paper Trading Bot (v2.8-Render — Backtested 2:1 Swing +2.00% TP / -1.00% SL | High-Conviction Filter)
+Autonomous Alpaca Paper Trading Bot (v2.9-Render — Backtested 2:1 Swing +2.00% TP / -1.00% SL | 27 Liquid US Stocks)
 - Strictly PAPER trading only (paper=True hardcoded).
 - NO crypto trading (zero new crypto entries; one-time flush of legacy crypto at US open if loss < $10,000).
 - Keeps existing open positions across restarts (CLOSE_ALL_ON_START = False) and RETAINS ALL
   open US stock positions overnight (no pre-close drain, no end-of-day forced sells).
-- 4 equal US stock/ETF slots (~24.5% of equity each), Long & Short, scored & ranked across 30 US symbols
+- 4 equal US stock/ETF slots (~24.5% of equity each), Long & Short, scored & ranked across 27 liquid US symbols (dropped sparse-IEX currency ETFs UUP/FXE/FXY)
   by 5 factors (EMA trend/ATR, crossover, RVOL, RSI, VWAP).
 - Backtested 2:1 Swing Exits: Resting server-side GTC LIMIT take-profit at +2.00% ($0 commission)
   paired with real-time -1.00% stop-loss (2.0:1 reward-to-risk; 33.3% breakeven win rate).
@@ -73,9 +73,6 @@ STOCK_SYMBOLS = [
     "IWM",
     "SMH",
     "GLD",
-    "UUP",
-    "FXE",
-    "FXY",
 ]
 
 MAX_OPEN_POSITIONS = 4  # Always up to 4 equal US stock slots (~24.5% each)
@@ -96,7 +93,7 @@ MAX_LEGACY_CRYPTO_LOSS_USD = (
     10000.0  # Flush any legacy crypto at US open ONLY if loss < $10,000
 )
 
-# Scorer thresholds (ranks all 30 symbols descending, filters out dead chop)
+# Scorer thresholds (ranks all 27 symbols descending, filters out dead chop)
 MIN_SIGNAL_SCORE = 3.50
 MIN_RELATIVE_VOLUME = 0.50
 
@@ -881,7 +878,7 @@ def start_stock_stream() -> None:
 
 if __name__ == "__main__":
     print(
-        "Starting Alpaca Paper Bot v2.8-Render (Backtested 2:1 Swing +2.00% TP / -1.00% SL | Score>=3.50)...",
+        "Starting Alpaca Paper Bot v2.9-Render (2:1 Swing +2.00% TP / -1.00% SL | Score>=3.50 | 27 Symbols)...",
         flush=True,
     )
     threading.Thread(target=start_health_server, daemon=True).start()
